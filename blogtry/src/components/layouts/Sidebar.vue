@@ -2,7 +2,7 @@
   <div class="sidebar-container">
   <div class="sidebar" :class="{ 'is-collapse': isCollapse }">
     <div class="logo">
-      <img class="logo-mark" src="/favicon.png" alt="" aria-hidden="true" />
+      <img class="logo-mark" :class="{ 'is-default-logo': logoUrl === DEFAULT_SITE_LOGO }" :src="logoUrl" alt="" aria-hidden="true" />
       <span v-show="!isCollapse" class="logo-label">小羊管理系统</span>
     </div>
     <el-menu class="admin-menu" :default-active="route.path" :collapse="isCollapse" background-color="transparent"
@@ -130,9 +130,11 @@
 import { computed } from 'vue'
 import { useRoute } from 'vue-router'
 import { useAuthStore } from '@/stores/auth'
+import { DEFAULT_SITE_LOGO, useSiteLogo } from '@/composables/useSiteLogo'
 
 const route = useRoute()
 const authStore = useAuthStore()
+const logoUrl = useSiteLogo()
 const isSuperAdmin = computed(() => authStore.isSuperAdmin())
 const isAdminOrAbove = computed(() => authStore.isAdminOrAbove())
 
@@ -175,6 +177,8 @@ const handleMenuSelect = () => {
       border-radius: var(--admin-radius-control);
       box-shadow: 0 0 24px var(--admin-brand-soft);
     }
+
+    .logo-mark.is-default-logo { filter: invert(1); }
 
     .logo-label {
       color: var(--admin-text);
@@ -235,4 +239,5 @@ const handleMenuSelect = () => {
     }
   }
 }
+:global(:root[data-admin-theme='light'] .sidebar .logo .logo-mark.is-default-logo) { filter: none; }
 </style>

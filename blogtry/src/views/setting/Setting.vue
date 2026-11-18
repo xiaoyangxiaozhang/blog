@@ -72,6 +72,7 @@ import { useRoute } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { getSettingGroup, updateSettingGroup } from '@/api/sysconfig'
 import { useAuthStore } from '@/stores/auth'
+import { refreshSiteLogo, setSiteLogo } from '@/composables/useSiteLogo'
 import BasicSettingsTab from './components/BasicSettingsTab.vue'
 import BlogSettingsTab from './components/BlogSettingsTab.vue'
 import MusicSettingsTab from './components/MusicSettingsTab.vue'
@@ -776,6 +777,7 @@ const handleSave = async () => {
     // 并行保存所有配置组
     await Promise.all(savePromises)
 
+    setSiteLogo(blogPayload['blog.favicon'])
     ElMessage.success('配置保存成功')
   } catch (e) {
     if (e instanceof Error) ElMessage.error(e.message)
@@ -810,7 +812,7 @@ watch(
 
 // 导入成功回调
 const handleImportSuccess = () => {
-  // 可以在这里添加导入成功后的逻辑
+  void refreshSiteLogo()
 }
 
 onMounted(() => {
