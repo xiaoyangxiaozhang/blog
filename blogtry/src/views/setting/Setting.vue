@@ -71,6 +71,7 @@ import { computed, ref, onMounted, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { getSettingGroup, updateSettingGroup } from '@/api/sysconfig'
+import { isBackgroundVideoUrl } from '@/utils/backgroundVideo'
 import { useAuthStore } from '@/stores/auth'
 import { refreshSiteLogo, setSiteLogo } from '@/composables/useSiteLogo'
 import BasicSettingsTab from './components/BasicSettingsTab.vue'
@@ -139,6 +140,7 @@ const blogForm = ref({
   // 全局样式
   favicon: '',
   background_image: '',
+  mobile_background_video: '',
   dynamic_cover: '',
   screenshot: '',
   theme_color: '#8183ff',
@@ -302,6 +304,7 @@ const loadBasicConfigs = async () => {
 const loadBlogConfigs = async () => {
   try {
     const configs = await loadConfigs('blog')
+    blogTabRef.value?.mobileVideoUploaderRef?.clearPendingFile()
 
     // 博客网站信息
     Object.assign(blogForm.value, {
@@ -315,6 +318,7 @@ const loadBlogConfigs = async () => {
       // 全局样式
       favicon: configs.favicon || '',
       background_image: configs.background_image || '',
+      mobile_background_video: configs.mobile_background_video || '',
       dynamic_cover: configs.dynamic_cover || '',
       screenshot: configs.screenshot || '',
       theme_color: configs.theme_color || '#8183ff',
@@ -573,6 +577,13 @@ const handleSave = async () => {
     return
   }
 
+  const mobileVideo = blogTabRef.value?.mobileVideoUploaderRef
+  if (!mobileVideo?.getPendingCount() && blogForm.value.mobile_background_video.trim() &&
+      !isBackgroundVideoUrl(blogForm.value.mobile_background_video)) {
+    ElMessage.warning('手机背景视频请填写站内路径或 HTTP(S) 视频地址，支持 MP4、WebM、MOV、M4V 和 OGG')
+    return
+  }
+
   saving.value = true
   try {
     // 先上传待上传的图片
@@ -599,6 +610,10 @@ const handleSave = async () => {
       if (blogUploaders.backgroundUploaderRef?.getPendingCount()) {
         const uploadedUrl = await blogUploaders.backgroundUploaderRef.uploadPendingFile()
         if (uploadedUrl) blogForm.value.background_image = uploadedUrl
+      }
+      if (mobileVideo?.getPendingCount()) {
+        const uploadedUrl = await mobileVideo.uploadPendingFile()
+        if (uploadedUrl) blogForm.value.mobile_background_video = uploadedUrl
       }
       if (blogUploaders.dynamicCoverUploaderRef?.getPendingCount()) {
         const uploadedUrl = await blogUploaders.dynamicCoverUploaderRef.uploadPendingFile()
@@ -638,6 +653,7 @@ const handleSave = async () => {
       'blog.established': blogForm.value.established,
       'blog.favicon': blogForm.value.favicon,
       'blog.background_image': blogForm.value.background_image,
+      'blog.mobile_background_video': blogForm.value.mobile_background_video.trim(),
       'blog.dynamic_cover': blogForm.value.dynamic_cover,
       'blog.screenshot': blogForm.value.screenshot,
       'blog.theme_color': blogForm.value.theme_color,

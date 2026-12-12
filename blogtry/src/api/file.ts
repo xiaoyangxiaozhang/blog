@@ -88,7 +88,18 @@ const throwIfAborted = (signal?: AbortSignal) => {
 
 const waitForRetry = async (attempt: number, signal?: AbortSignal) => {
   throwIfAborted(signal)
-  await new Promise(resolve => window.setTimeout(resolve, Math.min(1000 * 2 ** attempt, 8000)))
+  await new Promise<void>(resolve => {
+    const finish = () => {
+      signal?.removeEventListener('abort', abort)
+      resolve()
+    }
+    const abort = () => {
+      window.clearTimeout(timer)
+      finish()
+    }
+    const timer = window.setTimeout(finish, Math.min(1000 * 2 ** attempt, 8000))
+    signal?.addEventListener('abort', abort, { once: true })
+  })
   throwIfAborted(signal)
 }
 
@@ -127,22 +138,37 @@ const removeStoredUploadId = (key: string) => {
   }
 }
 
-const getChunkStatus = async (uploadId: string, { signal, maxRetries = DEFAULT_MAX_RETRIES }: UploadOptions) => {
+// 仅查询进度和幂等的分片 PUT 可以自动重试，创建任务失败不能直接重发。
+const retryChunkRequest = async <T>(
+  send: () => Promise<T>,
+  { signal, maxRetries = DEFAULT_MAX_RETRIES }: UploadOptions
+): Promise<T> => {
   for (let attempt = 0; ; attempt++) {
     throwIfAborted(signal)
     try {
-      return await request.get<unknown, ChunkUploadInitResponse>(`/admin/files/chunk/${encodeURIComponent(uploadId)}`, { signal })
+      return await send()
     } catch (error) {
       throwIfAborted(signal)
-      const { response, code } = error as AxiosError<{ code: number }>
-      // 仅由上传接口明确确认任务已失效。网关的普通 404 也不能清空断点。
-      if (response?.status === 404 && response.data?.code === CHUNK_UPLOAD_GONE) return null
+      const { response, code } = error as AxiosError
       const transient = response
         ? response.status >= 500 || response.status === 408 || response.status === 429
         : code === 'ERR_NETWORK' || code === 'ECONNABORTED' || code === 'ETIMEDOUT'
       if (!transient || attempt >= maxRetries) throw error
       await waitForRetry(attempt, signal)
     }
+  }
+}
+
+const getChunkStatus = async (uploadId: string, options: UploadOptions) => {
+  try {
+    return await retryChunkRequest(() => request.get<unknown, ChunkUploadInitResponse>(
+      `/admin/files/chunk/${encodeURIComponent(uploadId)}`, { signal: options.signal }
+    ), options)
+  } catch (error) {
+    const { response } = error as AxiosError<{ code: number }>
+    // 仅由上传接口明确确认任务已失效。网关的普通 404 也不能清空断点。
+    if (response?.status === 404 && response.data?.code === CHUNK_UPLOAD_GONE) return null
+    throw error
   }
 }
 
@@ -202,31 +228,16 @@ const uploadFileInChunks = async (file: File, type: string, options: UploadOptio
     const start = index * chunkSize
     const end = Math.min(start + chunkSize, file.size)
     const chunk = mergeOnly ? new Blob() : file.slice(start, end)
-    let result: ChunkUploadResponse | null = null
-    let lastError: unknown
-
-    for (let attempt = 0; attempt <= (options.maxRetries ?? DEFAULT_MAX_RETRIES); attempt += 1) {
-      try {
-        result = await request.put(`/admin/files/chunk/${encodeURIComponent(uploadId)}/${index}`, chunk, {
-          headers: { 'Content-Type': 'application/octet-stream' },
-          timeout: 0,
-          signal: options.signal,
-          onUploadProgress: event => {
-            emitProgress(options.onProgress, uploadedBytes + Math.min(event.loaded || 0, chunk.size), file.size)
-          }
-        })
-        break
-      } catch (error) {
-        lastError = error
-        throwIfAborted(options.signal)
-        if (attempt >= (options.maxRetries ?? DEFAULT_MAX_RETRIES)) break
-        await waitForRetry(attempt, options.signal)
+    const result = await retryChunkRequest(() => request.put<unknown, ChunkUploadResponse>(
+      `/admin/files/chunk/${encodeURIComponent(uploadId)}/${index}`, chunk, {
+        headers: { 'Content-Type': 'application/octet-stream' },
+        timeout: 0,
+        signal: options.signal,
+        onUploadProgress: event => {
+          emitProgress(options.onProgress, uploadedBytes + Math.min(event.loaded || 0, chunk.size), file.size)
+        }
       }
-    }
-
-    if (!result) {
-      throw lastError || new Error(`第 ${index + 1} 个分片上传失败`)
-    }
+    ), options)
 
     uploadedChunks.add(index)
     uploadedBytes += chunk.size

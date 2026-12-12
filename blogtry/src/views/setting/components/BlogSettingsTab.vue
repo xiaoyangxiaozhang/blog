@@ -42,6 +42,11 @@
           height="120px" :disabled="loading" />
       </el-form-item>
 
+      <el-form-item label="站点截图">
+        <ImageUploader ref="screenshotUploaderRef" v-model="form.screenshot" upload-type="博客截图" width="213px"
+          height="120px" :disabled="loading" />
+      </el-form-item>
+
       <el-form-item label="背景图片/视频">
         <ImageUploader ref="backgroundUploaderRef" v-model="form.background_image" upload-type="博客背景" width="213px"
           height="120px" :disabled="loading" allow-video />
@@ -49,9 +54,12 @@
           class="background-url-input" clearable />
       </el-form-item>
 
-      <el-form-item label="站点截图">
-        <ImageUploader ref="screenshotUploaderRef" v-model="form.screenshot" upload-type="博客截图" width="213px"
-          height="120px" :disabled="loading" />
+      <el-form-item label="手机背景视频">
+        <ImageUploader ref="mobileVideoUploaderRef" v-model="form.mobile_background_video" upload-type="博客背景"
+          width="213px" height="120px" :disabled="loading" video-only />
+        <el-input v-model="form.mobile_background_video" placeholder="可填写视频地址，留空沿用默认背景"
+          class="background-url-input" clearable :disabled="loading" @input="mobileVideoUploaderRef?.clearPendingFile()" />
+        <div class="video-hint">默认背景为视频时，可给手机选用更小的 MP4。</div>
       </el-form-item>
     </div>
 
@@ -295,6 +303,7 @@ interface BlogFormData {
   // 全局样式
   favicon: string
   background_image: string
+  mobile_background_video: string
   dynamic_cover: string
   screenshot: string
   theme_color: string
@@ -346,6 +355,7 @@ defineProps<{
 // 图片上传器引用
 const faviconUploaderRef = ref<InstanceType<typeof ImageUploader>>()
 const backgroundUploaderRef = ref<InstanceType<typeof ImageUploader>>()
+const mobileVideoUploaderRef = ref<InstanceType<typeof ImageUploader>>()
 const dynamicCoverUploaderRef = ref<InstanceType<typeof ImageUploader>>()
 const screenshotUploaderRef = ref<InstanceType<typeof ImageUploader>>()
 const aboutExhibitionUploaderRef = ref<InstanceType<typeof ImageUploader>>()
@@ -435,6 +445,7 @@ const handleFontSiteCommand = (url: string) => {
 defineExpose({
   faviconUploaderRef,
   backgroundUploaderRef,
+  mobileVideoUploaderRef,
   dynamicCoverUploaderRef,
   screenshotUploaderRef,
   aboutExhibitionUploaderRef
@@ -452,16 +463,31 @@ defineExpose({
   }
 
   .image-row {
-    display: flex;
-    gap: 40px;
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 400px), 1fr));
+    column-gap: 40px;
 
     .el-form-item {
       margin-bottom: 22px;
     }
+
+    :deep(.el-form-item__content) {
+      flex-direction: column;
+      align-items: flex-start;
+      min-width: 0;
+    }
+  }
+
+  .video-hint {
+    max-width: 280px;
+    margin-top: 8px;
+    line-height: 1.5;
+    font-size: 12px;
+    color: var(--el-text-color-secondary);
   }
 
   .background-url-input {
-    display: block;
+    max-width: 100%;
     width: 280px;
     margin-top: 8px;
   }
@@ -481,11 +507,6 @@ defineExpose({
 // 移动端适配
 @media (max-width: 768px) {
   .setting-form {
-    .image-row {
-      flex-direction: column;
-      gap: 0;
-    }
-
     .motto-inputs {
       flex-direction: column;
     }

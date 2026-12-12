@@ -733,24 +733,17 @@ const handleThemeChange = () => {
     renderCalendarChart()
   })
 }
-onMounted(async () => {
-  // 清除缓存的用户信息，强制从后端获取
-  authStore.clearUserInfo()
+onMounted(() => {
+  // 路由已取得用户资料。各面板独立加载，任一慢请求都不阻塞其他面板。
   window.addEventListener('admin-theme-change', handleThemeChange)
-  // 先获取用户信息
-  await authStore.fetchUserInfo()
-  await fetchDashboardData()
-  await nextTick()
-  // 延迟初始化图表，确保DOM完全渲染
-  setTimeout(() => {
-    initAllCharts()
-    // 初始化后再获取数据
-    fetchContributionData()
-    fetchTagData()
-    fetchTrendData()
-    fetchCategoryData()
-    fetchHitokoto()
-  }, 100)
+  void fetchDashboardData()
+  void fetchContributionData()
+  void fetchTagData()
+  void fetchTrendData()
+  void fetchCategoryData()
+  void fetchHitokoto()
+  // 图表容器已挂载，在各异步请求返回前同步完成初始化。
+  initAllCharts()
 })
 onUnmounted(() => {
   window.removeEventListener('admin-theme-change', handleThemeChange)

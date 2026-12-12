@@ -12,13 +12,13 @@
     </div>
 
     <div class="music-list-toolbar">
-      <el-button :disabled="locked || tracks.length >= 100" @click="add">添加歌曲</el-button>
+      <el-button :disabled="locked || tracks.length >= PLAYLIST_LIMIT" @click="add">添加歌曲</el-button>
       <el-button :disabled="locked" @click="batchInput?.click()">批量添加</el-button>
       <el-button :disabled="locked || hasUnsavedTracks || !tracks.length" :loading="resolvingLyrics" :title="hasUnsavedTracks ? '请先保存歌单' : '为缺失的歌词补充时间轴'" @click="resolveLyrics">补齐歌词</el-button>
       <input ref="batchInput" type="file" accept=".mp3,audio/mpeg" multiple hidden :disabled="locked" aria-label="批量添加 MP3" @change="uploadBatch">
-      <span class="music-count">{{ tracks.length }} / 100 首</span>
+      <span class="music-count">{{ tracks.length }} / {{ PLAYLIST_LIMIT }} 首</span>
     </div>
-    <p class="music-import-hint">同名同歌手自动归组、重复版本跳过。文件名用“_原曲 / _伴奏 / _人声”标注，未标注按原曲。</p>
+    <p class="music-import-hint">同名同歌手自动归组、重复版本跳过。歌单已满时仍可补充已有歌曲的音源。文件名用“_原曲 / _伴奏 / _人声”标注，未标注按原曲。</p>
     <p v-if="batchTotal" class="music-batch-status" role="status" aria-live="polite" aria-atomic="true">
       正在添加 {{ batchIndex }} / {{ batchTotal }}：{{ batchName }} · {{ uploadingKind === 'cover' ? '封面' : '音频' }} {{ uploadProgress }}%
     </p>
@@ -111,6 +111,7 @@ import MusicLyricsEditor from './MusicLyricsEditor.vue'
 import { musicModes, musicModeLabels, normalizeMusicTrack, defaultMusicMode, syncMusicDefault, musicUploadInfo, findMusicGroup, type MusicMode, type MusicTrack } from '@/utils/musicSources'
 type Mp3Metadata = Awaited<ReturnType<typeof readMp3Metadata>>
 const props = defineProps<{ readonly?: boolean; saving?: boolean }>()
+const PLAYLIST_LIMIT = 200
 const tracks = ref<MusicTrack[]>([])
 const downloadEnabled = ref(false)
 const loading = ref(false)
@@ -119,7 +120,10 @@ const savedTracks = ref<Record<string, string>>({})
 const savedLyricsTracks = ref<Record<string, string>>({})
 const visitedTracks = ref(new Set<string>())
 const resolvingLyrics = ref(false)
-const hasUnsavedTracks = computed(() => tracks.value.some(track => savedTracks.value[track.id] !== trackSignature(track)))
+const hasUnsavedTracks = computed(() =>
+  tracks.value.length !== Object.keys(savedTracks.value).length ||
+  tracks.value.some(track => savedTracks.value[track.id] !== trackSignature(track))
+)
 const error = ref('')
 const uploadingId = ref('')
 const uploadingKind = ref<'audio' | 'cover'>('audio')
@@ -179,7 +183,7 @@ async function load() {
 }
 
 function add() {
-  if (locked.value || tracks.value.length >= 100) return
+  if (locked.value || tracks.value.length >= PLAYLIST_LIMIT) return
   const id = crypto.randomUUID()
   tracks.value.push(normalizeMusicTrack({ id, title: '', artist: '', src: '', cover: '', duration: 0 }))
   revealTrack(id)
@@ -339,7 +343,7 @@ async function uploadBatch(event: Event) {
       const info = musicUploadInfo(file, metadata)
       const existing = findMusicGroup(tracks.value, info.title, info.artist)
       if (existing?.sources[info.mode].src.trim()) { skipped++; continue }
-      if (!existing && tracks.value.length >= 100) { overLimit++; continue }
+      if (!existing && tracks.value.length >= PLAYLIST_LIMIT) { overLimit++; continue }
       const track = existing || normalizeMusicTrack({ id: crypto.randomUUID(), title: info.title, artist: info.artist, src: '', cover: '', duration: 0 })
       uploadingId.value = track.id
       uploadingMode.value = info.mode
@@ -354,7 +358,7 @@ async function uploadBatch(event: Event) {
     const summary = `新增 ${added} 首，补充 ${attached} 个音源${skipped ? `，跳过 ${skipped} 个重复版本` : ''}`
     const messages: string[] = []
     if (failed.length) messages.push(`${failed.length} 首上传失败：${failed.join('、')}，可重新选择失败文件。`)
-    if (overLimit) messages.push(`歌单最多 100 首，另有 ${overLimit} 首未添加。`)
+    if (overLimit) messages.push(`歌单最多 ${PLAYLIST_LIMIT} 首，另有 ${overLimit} 首未添加。`)
     if (messages.length) error.value = `${messages.join('')}${summary}${added ? '，保存配置后生效。' : '。'}`
     if (incomplete) ElMessage.warning(`${summary}，其中 ${incomplete} 首的歌曲信息或封面需手动补充，保存配置后生效。`)
     else if (added || attached) ElMessage.success(`${summary}，保存配置后生效`)
@@ -366,6 +370,10 @@ async function uploadBatch(event: Event) {
 }
 async function save() {
   if (props.readonly || !ready.value || loading.value || uploadingId.value || batchTotal.value) { ElMessage.warning('请等待歌单加载或文件上传完成'); return }
+  if (tracks.value.length > PLAYLIST_LIMIT) {
+    error.value = `歌单最多 ${PLAYLIST_LIMIT} 首，请移除 ${tracks.value.length - PLAYLIST_LIMIT} 首后再保存。`
+    return
+  }
   tracks.value.forEach(syncMusicDefault)
   const payload = tracks.value.map(track => ({ ...track, title: track.title.trim(), artist: track.artist.trim(), src: track.src.trim(), cover: track.cover?.trim() || '' }))
   const invalid = payload.findIndex(track => !track.title || !validSource(track.src) || musicModes.some(mode => { const source = track.sources[mode]; return source.src.trim() && (!validSource(source.src.trim()) || !Number.isInteger(source.offset_ms) || Math.abs(source.offset_ms) > 120000) }))

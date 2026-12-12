@@ -20,7 +20,7 @@ const status = n => ({ upload_id: 'original', total_chunks: 20, chunk_size: chun
 const done = { completed: true, file: { file_url: '/music.mp3' } }
 const httpError = (status, code) => Object.assign(new Error('HTTP error'), { response: { status, data: { code } } })
 
-function fixture(get, put) {
+function fixture(get, put, clock) {
   const ids = new Map([[storageKey, 'original']])
   const timers = [], parts = [], progress = []
   let created = 0
@@ -46,7 +46,8 @@ function fixture(get, put) {
     exports, Blob, require: name => modules[name],
     window: {
       localStorage: { getItem: k => ids.get(k), setItem: (k, v) => ids.set(k, v), removeItem: k => ids.delete(k) },
-      setTimeout: (cb, ms) => { timers.push(ms); queueMicrotask(cb) }
+      setTimeout: (cb, ms) => { timers.push(ms); queueMicrotask(cb) },
+      ...clock
     }
   })
   return {
@@ -124,4 +125,51 @@ test('completed task returns its URL directly, cancellation preserves the resume
   assert.equal(cancelled.id, 'original')
   assert.equal(cancelled.created, 0)
   assert.deepEqual(cancelled.timers, [])
+})
+
+test('permanent PUT errors stop immediately and keep the current upload ID', async () => {
+  for (const error of [httpError(400, 40001), httpError(403, 403), httpError(413, 413), httpError(404, 40007), new Error('invalid chunk')]) {
+    const f = fixture(async () => status(18), () => { throw error })
+    await assert.rejects(f.upload(), e => e === error)
+    assert.deepEqual(f.parts, [['/admin/files/chunk/original/18', chunkSize]])
+    assert.deepEqual(f.timers, [])
+    assert.equal(f.id, 'original')
+  }
+})
+
+test('transient PUT errors retry the same part and preserve progress, with a retry limit', async () => {
+  let attempts = 0
+  const errors = [httpError(408, 408), httpError(429, 429), httpError(503, 503)]
+  const f = fixture(async () => status(19), () => {
+    if (attempts < errors.length) throw errors[attempts++]
+    return done
+  })
+  assert.equal(await f.upload(), done.file)
+  assert.deepEqual(f.parts, Array(4).fill(['/admin/files/chunk/original/19', chunkSize]))
+  assert.deepEqual(f.timers, [1000, 2000, 4000])
+  assert.equal(f.progress.at(-1).loaded, file.size)
+
+  const network = Object.assign(new Error('disconnected'), { code: 'ERR_NETWORK' })
+  const interrupted = fixture(async () => status(18), () => { throw network })
+  await assert.rejects(interrupted.upload({ maxRetries: 1 }), e => e === network)
+  assert.equal(interrupted.parts.length, 2)
+  assert.deepEqual(interrupted.timers, [1000])
+  assert.equal(interrupted.id, 'original')
+})
+
+test('cancelling a backoff clears the timer without sending another chunk', async () => {
+  const controller = new AbortController()
+  const timer = Promise.withResolvers()
+  let cleared
+  const f = fixture(async () => status(19), () => { throw httpError(503, 503) }, {
+    setTimeout() { timer.resolve(); return 17 },
+    clearTimeout(id) { cleared = id }
+  })
+  const uploading = f.upload({ signal: controller.signal })
+  await timer.promise
+  controller.abort()
+  await assert.rejects(uploading, { name: 'AbortError' })
+  assert.equal(cleared, 17)
+  assert.equal(f.parts.length, 1)
+  assert.equal(f.id, 'original')
 })

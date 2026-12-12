@@ -2,7 +2,7 @@
   <div class="image-uploader">
     <div class="uploader-container" :style="{ width, height }">
       <el-upload class="uploader-box" :show-file-list="false" :http-request="handleUpload" :accept="accept" :disabled="disabled">
-        <video v-if="imageUrl && isVideoPreview" :src="imageUrl" class="preview-media" muted loop autoplay playsinline />
+        <video v-if="imageUrl && isVideoPreview" :src="imageUrl" class="preview-media" muted loop :autoplay="!videoOnly" :preload="videoOnly ? 'metadata' : undefined" playsinline />
         <img v-else-if="imageUrl" :src="imageUrl" class="preview-image" />
         <div v-else class="upload-placeholder">
           <el-icon :size="40">
@@ -11,7 +11,7 @@
         </div>
       </el-upload>
 
-      <button v-if="imageUrl && !disabled" type="button" class="delete-btn" @click.stop="handleDelete" aria-label="移除图片">
+      <button v-if="imageUrl && !disabled" type="button" class="delete-btn" @click.stop="handleDelete" :aria-label="isVideoPreview ? '移除视频' : '移除图片'">
         <el-icon>
           <Delete />
         </el-icon>
@@ -27,7 +27,7 @@
       </div>
     </div>
 
-    <ImageUploadOptions compact :disabled="disabled || uploading || cropSaving" />
+    <ImageUploadOptions v-if="!videoOnly" compact :disabled="disabled || uploading || cropSaving" />
 
     <div v-if="cropVisible" class="crop-dialog-mask" @click.self="cancelCrop">
       <section class="crop-dialog" role="dialog" aria-modal="true" aria-labelledby="crop-dialog-title">
@@ -67,6 +67,7 @@ import { ref, computed, nextTick, onUnmounted, watch } from 'vue'
 import { ElMessage, type UploadRequestOptions } from 'element-plus'
 import { Plus, Delete } from '@element-plus/icons-vue'
 import ImageUploadOptions from './ImageUploadOptions.vue'
+import { MOBILE_VIDEO_ACCEPT, isMobileVideoFile, isBackgroundVideoUrl } from '@/utils/backgroundVideo'
 import { keepOriginalImages } from '@/utils/imageUploadPreference'
 import { hasJPEGHeader, hasTIFFHeader } from '@/utils/imageUpload'
 import { isRawImageFile, uploadFile, type UploadProgress } from '@/api/file'
@@ -78,6 +79,7 @@ export interface ImageUploaderProps {
   height?: string // 高度
   disabled?: boolean
   allowVideo?: boolean // 是否允许上传视频并预览视频
+  videoOnly?: boolean
   crop?: boolean // 是否在上传图片后提供 16:9 裁切
 }
 
@@ -87,6 +89,7 @@ const props = withDefaults(defineProps<ImageUploaderProps>(), {
   height: '120px',
   disabled: false,
   allowVideo: false,
+  videoOnly: false,
   crop: false
 })
 
@@ -122,9 +125,12 @@ const cropDragState = ref({
   startTop: 0
 })
 
-const accept = computed(() => props.allowVideo ? 'image/*,.dng,.tif,.tiff,video/*' : 'image/*,.dng,.tif,.tiff')
+const accept = computed(() => {
+  if (props.videoOnly) return MOBILE_VIDEO_ACCEPT
+  return props.allowVideo ? 'image/*,.dng,.tif,.tiff,video/*' : 'image/*,.dng,.tif,.tiff'
+})
 const isVideoPreview = computed(() => {
-  if (pendingFile.value?.type.startsWith('video/')) return true
+  if (props.videoOnly || pendingFile.value?.type.startsWith('video/')) return true
   return /\.(mp4|webm|ogg|mov|m4v)(?:$|[?#])/i.test(props.modelValue || '')
 })
 
@@ -132,6 +138,7 @@ const isVideoPreview = computed(() => {
 const imageUrl = computed(() => {
   // 如果有本地预览，优先显示本地预览
   if (previewUrl.value) return previewUrl.value
+  if (props.videoOnly && !isBackgroundVideoUrl(props.modelValue || '')) return ''
   return props.modelValue || ''
 })
 
@@ -287,13 +294,17 @@ const handleUpload = async (options: UploadRequestOptions): Promise<void> => {
   const file = options.file as File
 
   // 验证文件类型
-  const isAllowed = file.type.startsWith('image/') || isRawImageFile(file) || (props.allowVideo && file.type.startsWith('video/'))
-  if (!isAllowed) {
+  if (props.videoOnly) {
+    if (!isMobileVideoFile(file)) {
+      ElMessage.error('请选择 MP4、WebM 或 MOV 视频')
+      return
+    }
+  } else if (!file.type.startsWith('image/') && !isRawImageFile(file) && !(props.allowVideo && file.type.startsWith('video/'))) {
     ElMessage.error(props.allowVideo ? '请选择图片或视频文件' : '请选择图片文件')
     return Promise.reject()
   }
 
-  const needsServerPreview = isRawImageFile(file) || await hasTIFFHeader(file)
+  const needsServerPreview = !props.videoOnly && (isRawImageFile(file) || await hasTIFFHeader(file))
   if (needsServerPreview && keepOriginalImages.value) {
     ElMessage.warning('RAW/TIFF 需要转换为 JPEG 预览；保留原图请使用 JPEG、PNG、WebP、GIF。')
     return
@@ -345,11 +356,8 @@ const handleUpload = async (options: UploadRequestOptions): Promise<void> => {
   return Promise.resolve()
 }
 
-// 删除文件
-const handleDelete = () => {
-  if (props.disabled) return
-
-  // 清理本地预览
+// 选择本地文件后改填地址时，丢弃待上传文件，保留用户输入的地址。
+const clearPendingFile = () => {
   revokePreviewUrl()
   pendingFile.value = null
   selectedFile.value = null
@@ -358,6 +366,11 @@ const handleDelete = () => {
   uploadError.value = false
   uploadProgress.value = 0
   resetCrop()
+}
+
+const handleDelete = () => {
+  if (props.disabled) return
+  clearPendingFile()
   emit('update:modelValue', '')
 }
 
@@ -421,6 +434,7 @@ const setPendingFile = (file: File) => {
 defineExpose({
   uploadPendingFile,
   getPendingCount,
+  clearPendingFile,
   setPendingFile
 })
 
