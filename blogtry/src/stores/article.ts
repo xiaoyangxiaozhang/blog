@@ -1,6 +1,6 @@
 import { defineStore } from 'pinia'
 import { ref, computed } from 'vue'
-import type { Article } from '@/types/article'
+import type { Article, CreateArticleRequest, UpdateArticleRequest } from '@/types/article'
 import type { Category } from '@/types/category'
 import type { Tag } from '@/types/tag'
 import { getArticles, createArticle, updateArticle, deleteArticle, getArticle } from '@/api/article'
@@ -114,7 +114,7 @@ export const useArticleStore = defineStore('article', () => {
   }
 
   // 创建文章
-  const addArticle = async (article: Omit<Article, 'id'>) => {
+  const addArticle = async (article: CreateArticleRequest) => {
     articleLoading.value = true
     articleError.value = null
     try {
@@ -133,7 +133,7 @@ export const useArticleStore = defineStore('article', () => {
   }
 
   // 更新文章
-  const updateArticleById = async (id: number, article: Partial<Article>) => {
+  const updateArticleById = async (id: number, article: UpdateArticleRequest) => {
     articleLoading.value = true
     articleError.value = null
     try {

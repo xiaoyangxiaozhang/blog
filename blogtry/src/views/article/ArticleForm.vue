@@ -1,5 +1,5 @@
 <template>
-  <div class="article-editor-page">
+  <div class="article-editor-page" v-loading="!ready">
     <!-- 固定顶部导航栏 -->
     <header class="editor-header">
       <div class="header-left">
@@ -9,7 +9,7 @@
 
       <div class="header-center">
         <div class="title-container">
-          <input v-model="formData.title" placeholder="请输入文章标题..." aria-label="文章标题" maxlength="200" class="simple-title-input" />
+          <input v-model="formData.title" :disabled="!ready" placeholder="请输入文章标题..." aria-label="文章标题" maxlength="200" class="simple-title-input" />
           <button type="button" class="ai-title-button" aria-label="AI 生成文章标题" :disabled="generatingTitle" @click="handleGenerateTitle">
             <i :class="generatingTitle ? 'ri-loader-line is-loading' : 'ri-quill-pen-ai-line'"></i>
           </button>
@@ -28,7 +28,7 @@
 
     <!-- 主编辑区域 -->
     <main class="editor-main" v-loading="loading">
-      <CodeMirrorEditor v-model="formData.content" @save="handleSave(false)" />
+      <CodeMirrorEditor v-if="ready" v-model="formData.content" @save="handleSave(false)" />
     </main>
 
     <!-- 侧边抽屉 - 文章设置 -->
@@ -167,12 +167,13 @@
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, onMounted, onUnmounted, computed, watch } from 'vue'
+import { ref, reactive, shallowRef, onMounted, onUnmounted, computed, watch } from 'vue'
 import { useRoute, useRouter, onBeforeRouteLeave } from 'vue-router'
 import { ElMessage, ElMessageBox, ElLoading } from 'element-plus'
 import { Setting, ArrowLeft } from '@element-plus/icons-vue'
 import type { FormInstance, FormRules } from 'element-plus'
-import type { Article } from '@/types/article'
+import { useAuthStore } from '@/stores/auth'
+import { useDraftBackup } from './draftBackup'
 import { useArticleStore } from '@/stores/article'
 import { getArticle } from '@/api/article'
 import { getSettingGroup } from '@/api/sysconfig'
@@ -180,7 +181,7 @@ import { downloadImage } from '@/api/tools'
 import { uploadFile } from '@/api/file'
 import { generateAISummary, generateSummary, generateTitle } from '@/api/ai'
 import { parseBackendDate, formatForBackend } from '@/utils/date'
-import { useDebounceFn, useMediaQuery } from '@vueuse/core'
+import { useMediaQuery } from '@vueuse/core'
 import { useAutoLocation } from '@/composables/useAutoLocation'
 import ImageUploader from '@/components/common/ImageUploader.vue'
 import CodeMirrorEditor from './components/CodeMirrorEditor.vue'
@@ -200,11 +201,11 @@ const articleStore = useArticleStore()
 const loading = ref(false)
 const drawerVisible = ref(false)
 const coverMakerVisible = ref(false)
-const articleInfo = ref<Article>({} as Article)
-const isSaved = ref(false) // 标记是否已保存，用于判断是否需要提示
-const draftArticleId = ref<number | null>(null) // 草稿文章ID（新建模式下）
-const originalIsPublish = ref<boolean>(false) // 文章原始发布状态
-const isUnmounted = ref(false) // 标记组件是否已卸载
+const ready = ref(false)
+let disposed = false
+const articleId = ref<number | null>(route.name === 'ArticleEdit' ? Number(route.params.id) : null)
+const isEdit = computed(() => articleId.value !== null)
+const coverFile = ref<File | null>(null)
 const onlineImageUrl = ref('') // 在线图片URL
 const downloadingImage = ref(false) // 下载图片状态
 const generatingAISummary = ref(false) // 生成AI总结状态
@@ -214,9 +215,6 @@ const generatingTitle = ref(false) // 生成标题状态
 // 计算属性
 const categories = computed(() => articleStore.categories)
 const tags = computed(() => articleStore.tags)
-
-// 判断是否为编辑模式
-const isEdit = computed(() => route.name === 'ArticleEdit')
 
 // 系统设置数据
 const basicSettings = ref<Record<string, string>>({})
@@ -245,16 +243,6 @@ const authorInfo = computed(() => {
   }
 })
 
-// 判断是否允许自动保存（只有草稿或新建文章才自动保存）
-const canAutoSave = computed(() => {
-  if (!isEdit.value) {
-    // 新建文章：允许自动保存
-    return true
-  }
-  // 编辑文章：只有原始状态是未发布才允许自动保存
-  return !originalIsPublish.value
-})
-
 // 表单数据
 const formData = reactive({
   title: '',
@@ -273,30 +261,27 @@ const formData = reactive({
   update_time: null as Date | null
 })
 
-// 保存原始数据快照，用于检测变化
-const originalData = reactive({
-  title: '',
-  content: '',
-  summary: '',
-  ai_summary: '',
-  cover: '',
-  category_id: undefined as number | undefined,
-  tag_ids: [] as number[],
-  location: '',
-  is_top: false,
-  is_essence: false,
-  is_outdated: false,
-  is_publish: false,
-  publish_time: null as Date | null,
-  update_time: null as Date | null
+// 数组和日期需要与编辑中的表单隔离。只将实际发出的快照标记为已保存。
+const snapshot = () => ({
+  ...formData,
+  tag_ids: [...formData.tag_ids],
+  publish_time: formData.publish_time && new Date(formData.publish_time),
+  update_time: formData.update_time && new Date(formData.update_time)
+})
+const saved = shallowRef(snapshot())
+const pendingCover = () => !!(onlineImageUrl.value.trim() || coverFile.value || coverUploaderRef.value?.getPendingCount())
+const hasFormChanged = () => pendingCover() || (Object.keys(formData) as (keyof typeof formData)[]).some(key => {
+  if (key === 'tag_ids') return [...formData.tag_ids].sort().join() !== [...saved.value.tag_ids].sort().join()
+  if (key === 'publish_time' || key === 'update_time') return formData[key]?.getTime() !== saved.value[key]?.getTime()
+  return formData[key] !== saved.value[key]
 })
 
 const { locating, fill: fillLocation, cancel: cancelLocation, wait: waitForLocation } = useAutoLocation(
   location => {
     formData.location = location
-    originalData.location = location
+    saved.value.location = location
   },
-  () => !isEdit.value && !isSaved.value && !formData.location
+  () => !isEdit.value && !formData.location
 )
 
 // 表单验证规则
@@ -307,317 +292,213 @@ const formRules: FormRules = {
   ]
 }
 
-// 自动保存草稿（30秒一次 + 离开页面时）
-const saveDraftSilently = async () => {
-  // 组件已卸载，不执行
-  if (isUnmounted.value) {
-    return
-  }
-
-  // 只有标题或内容不为空时才保存
-  if (!formData.title.trim() && !formData.content.trim()) {
-    return
-  }
-
-  // 重要：再次检查是否允许自动保存
-  if (isSaved.value || loading.value || !canAutoSave.value || formData.is_publish) {
-    return
-  }
-
-  try {
-    const draftCover = formData.cover.startsWith('blob:') ? originalData.cover : formData.cover
-    // 准备保存数据
-    const saveData: any = {
-      title: formData.title.trim() || `未命名草稿 ${new Date().toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })}`,
-      content: formData.content.trim(),
-      summary: formData.summary.trim(),
-      cover: draftCover || '',
-      category_id: formData.category_id,
-      tag_ids: Array.from(formData.tag_ids || []),
-      location: formData.location.trim(),
-      is_top: formData.is_top,
-      is_essence: formData.is_essence,
-      is_outdated: formData.is_outdated,
-      is_publish: formData.is_publish
-    }
-
-    if (isEdit.value) {
-      // 编辑模式：更新文章内容和发布状态
-      const id = Number(route.params.id)
-      await articleStore.updateArticleById(id, saveData)
-    } else if (draftArticleId.value) {
-      // 新建模式：更新已创建的草稿（保持未发布状态）
-      saveData.is_publish = false
-      await articleStore.updateArticleById(draftArticleId.value, saveData)
-    } else {
-      // 新建模式：首次保存，创建新草稿
-      saveData.is_publish = false
-      saveData.publish_time = ''
-      saveData.update_time = ''
-      const result = await articleStore.addArticle(saveData)
-      draftArticleId.value = result.id
-    }
-  } catch (error) {
-    // 自动保存失败，静默处理
-  }
+type Backup = {
+  articleId: number | null
+  fields: ReturnType<typeof snapshot>
+  onlineImageUrl: string
+  time: number
 }
 
-// 30秒自动保存（使用防抖）
-const debouncedSaveDraft = useDebounceFn(saveDraftSilently, 30000)
+const backup = useDraftBackup<Backup>(useAuthStore().currentUser?.id, articleId.value)
+let backupAvailable = true
+let restored = false
+let backupTimer: ReturnType<typeof setTimeout> | undefined
+let draftTimer: ReturnType<typeof setTimeout> | undefined
 
-// 监听表单变化，触发自动保存
-watch(
-  () => ({
-    title: formData.title,
-    content: formData.content,
-    summary: formData.summary,
-    ai_summary: formData.ai_summary,
-    cover: formData.cover,
-    category_id: formData.category_id,
-    tag_ids: formData.tag_ids,
-    location: formData.location,
-    is_top: formData.is_top,
-    is_essence: formData.is_essence
-  }),
-  () => {
-    // 只有草稿或新建文章才自动保存，且文章未标记为发布
-    if (!isSaved.value && !loading.value && canAutoSave.value && !formData.is_publish) {
-      debouncedSaveDraft()
-    }
-  },
-  { deep: true }
-)
+const disableBackup = () => {
+  if (backupAvailable) ElMessage.warning('本机草稿备份不可用，请及时保存文章')
+  backupAvailable = false
+}
+
+const syncBackup = async (discard = false) => {
+  clearTimeout(backupTimer)
+  backupTimer = undefined
+  if (!ready.value || !backupAvailable) return
+  if (discard || !hasFormChanged()) {
+    await backup.write().catch(disableBackup)
+    return
+  }
+  const fields = snapshot()
+  // 临时预览地址在刷新后不可用，本机备份只保留已上传封面和在线图片地址。
+  if (fields.cover.startsWith('blob:')) fields.cover = saved.value.cover
+  await backup.write({ articleId: articleId.value, fields, onlineImageUrl: onlineImageUrl.value, time: Date.now() })
+    .catch(disableBackup)
+}
+
+const canAutoSave = () => !restored && !saved.value.is_publish && !formData.is_publish &&
+  !!formData.content.trim() && !pendingCover()
+
+watch([formData, onlineImageUrl], () => {
+  if (!ready.value) return
+  // 持续输入也定期落盘，避免一直等到停笔才备份。
+  backupTimer ??= setTimeout(() => void syncBackup(), 500)
+  clearTimeout(draftTimer)
+  if (canAutoSave() && hasFormChanged()) {
+    draftTimer = setTimeout(() => void save(false), 30000)
+  }
+}, { deep: true })
 
 // ==================== 数据获取函数 ====================
 
 // 获取文章详情（编辑模式）
 const fetchArticle = async (id: number) => {
-  try {
-    loading.value = true
-    const article = await getArticle(id)
-    articleInfo.value = article
-
-    // 记录文章原始发布状态（用于判断是否允许自动保存）
-    originalIsPublish.value = article.is_publish
-
-    // 填充表单数据
-    const data = {
-      title: article.title,
-      content: article.content,
-      summary: article.summary,
-      ai_summary: article.ai_summary || '',
-      cover: article.cover?.startsWith('blob:') ? '' : (article.cover || ''),
-      category_id: article.category?.id || undefined,
-      tag_ids: article.tags?.map(tag => tag.id) || [],
-      location: (article as any).location || '',
-      is_top: article.is_top || false,
-      is_essence: article.is_essence || false,
-      is_outdated: (article as any).is_outdated || false,
-      is_publish: article.is_publish || false,
-      publish_time: parseBackendDate(article.publish_time),
-      update_time: parseBackendDate(article.update_time)
-    }
-
-    Object.assign(formData, data)
-    // 同时保存原始数据（Date 对象需要单独复制）
-    Object.assign(originalData, {
-      ...data,
-      publish_time: data.publish_time ? new Date(data.publish_time) : null,
-      update_time: data.update_time ? new Date(data.update_time) : null
-    })
-  } catch (error) {
-    ElMessage.error('获取文章详情失败')
-    router.push('/articles')
-  } finally {
-    loading.value = false
+  const article = await getArticle(id)
+  // 填充表单数据
+  const data = {
+    title: article.title,
+    content: article.content,
+    summary: article.summary || '',
+    ai_summary: article.ai_summary || '',
+    cover: article.cover?.startsWith('blob:') ? '' : (article.cover || ''),
+    category_id: article.category?.id || undefined,
+    tag_ids: article.tags?.map(tag => tag.id) || [],
+    location: article.location || '',
+    is_top: article.is_top || false,
+    is_essence: article.is_essence || false,
+    is_outdated: article.is_outdated || false,
+    is_publish: article.is_publish || false,
+    publish_time: parseBackendDate(article.publish_time),
+    update_time: parseBackendDate(article.update_time)
   }
+
+  Object.assign(formData, data)
+  saved.value = snapshot()
+  articleId.value = id
 }
 
-// 保存文章
-const handleSave = async (autoRedirect: boolean = true) => {
-  // 防止重复点击
-  if (loading.value) return
-  
+const uploadCover = async () => {
+  // 处理封面：优先级为 在线图片 > 制作封面文件 > 上传器文件
   try {
-    loading.value = true
-    
-    // 验证标题
-    if (formRef.value) {
-      await formRef.value.validate()
-    } else {
-      // 表单未渲染时，手动验证标题
-      if (!formData.title || !formData.title.trim()) {
-        ElMessage.error('请输入文章标题')
-        return
-      }
-    }
+    // 1. 如果有在线图片URL，先下载并上传
+    if (onlineImageUrl.value && onlineImageUrl.value.trim()) {
+      downloadingImage.value = true
+      try {
+        // 下载图片
+        const downloadResult = await downloadImage({ url: onlineImageUrl.value.trim() })
 
-    // 手动验证内容
-    if (!formData.content || !formData.content.trim()) {
-      ElMessage.error('请输入文章内容')
-      return
-    }
-
-    await waitForLocation()
-
-    // 处理封面：优先级为 在线图片 > 制作封面文件 > 上传器文件
-    try {
-      // 1. 如果有在线图片URL，先下载并上传
-      if (onlineImageUrl.value && onlineImageUrl.value.trim()) {
-        downloadingImage.value = true
-        try {
-          // 下载图片
-          const downloadResult = await downloadImage({ url: onlineImageUrl.value.trim() })
-
-          // 将base64数据转换为Blob
-          const base64Data = downloadResult.data
-          const byteCharacters = atob(base64Data)
-          const byteNumbers = new Array(byteCharacters.length)
-          for (let i = 0; i < byteCharacters.length; i++) {
-            byteNumbers[i] = byteCharacters.charCodeAt(i)
-          }
-          const byteArray = new Uint8Array(byteNumbers)
-          const blob = new Blob([byteArray], { type: downloadResult.content_type })
-
-          // 创建文件对象并上传
-          const file = new File([blob], 'cover.jpg', { type: downloadResult.content_type })
-          const uploadResult = await uploadFile(file, '文章封面')
-          formData.cover = uploadResult.file_url
-
-          // 清空在线图片URL
-          onlineImageUrl.value = ''
-        } catch (error: any) {
-          ElMessage.error(error.message || '在线图片下载失败')
-          return
-        } finally {
-          downloadingImage.value = false
+        // 将base64数据转换为Blob
+        const base64Data = downloadResult.data
+        const byteCharacters = atob(base64Data)
+        const byteNumbers = new Array(byteCharacters.length)
+        for (let i = 0; i < byteCharacters.length; i++) {
+          byteNumbers[i] = byteCharacters.charCodeAt(i)
         }
+        const byteArray = new Uint8Array(byteNumbers)
+        const blob = new Blob([byteArray], { type: downloadResult.content_type })
+
+        // 创建文件对象并上传
+        const file = new File([blob], 'cover.jpg', { type: downloadResult.content_type })
+        const uploadResult = await uploadFile(file, '文章封面')
+        formData.cover = uploadResult.file_url
+
+        // 清空在线图片URL
+        onlineImageUrl.value = ''
+      } catch (error: any) {
+        ElMessage.error(error.message || '在线图片下载失败')
+        return
+      } finally {
+        downloadingImage.value = false
       }
-      // 2. 如果没有在线图片，但有制作封面的文件
-      else if (coverFile.value) {
-        const result = await uploadFile(coverFile.value, '文章封面')
-        formData.cover = result.file_url
-        coverFile.value = null // 清理文件对象
-      }
-      // 3. 最后处理 ImageUploader 中的文件
-      else if (coverUploaderRef.value) {
-        await coverUploaderRef.value.uploadPendingFile()
-      }
-    } catch (error: any) {
-      loading.value = false
-      ElMessage.error(error.message || '封面上传失败')
-      return
     }
-
-    // 准备提交数据
-    const submitData: any = {
-      title: formData.title.trim(),
-      content: formData.content.trim(),
-      summary: formData.summary.trim(),
-      ai_summary: formData.ai_summary.trim(),
-      cover: formData.cover.startsWith('blob:') ? (originalData.cover || '') : (formData.cover || ''),
-      tag_ids: Array.from(formData.tag_ids || []),
-      location: formData.location.trim(),
-      is_top: formData.is_top,
-      is_essence: formData.is_essence,
-      is_outdated: formData.is_outdated,
-      is_publish: formData.is_publish
+    // 2. 如果没有在线图片，但有制作封面的文件
+    else if (coverFile.value) {
+      const result = await uploadFile(coverFile.value, '文章封面')
+      formData.cover = result.file_url
+      coverFile.value = null // 清理文件对象
     }
-
-    // 可选字段：只在有值时添加
-    if (formData.category_id) {
-      submitData.category_id = formData.category_id
+    // 3. 最后处理 ImageUploader 中的文件
+    else if (coverUploaderRef.value) {
+      await coverUploaderRef.value.uploadPendingFile()
     }
-
-    // 时间字段处理：Date 对象转换为后端格式（YYYY-MM-DD HH:mm:ss）
-    // 编辑模式下必须包含这些字段（即使为空）
-    if (isEdit.value || formData.publish_time) {
-      submitData.publish_time = formatForBackend(formData.publish_time)
-    }
-
-    if (isEdit.value || formData.update_time) {
-      submitData.update_time = formatForBackend(formData.update_time)
-    }
-
-    // 自动生成摘要
-    if (!submitData.summary && submitData.content) {
-      submitData.summary = submitData.content
-        .replace(/[#*`>\-\[\]]/g, '')
-        .replace(/\s+/g, ' ')
-        .trim()
-        .slice(0, 200)
-    }
-
-    // 提交数据
-    const id = Number(route.params.id)
-
-    if (isEdit.value) {
-      await articleStore.updateArticleById(id, submitData)
-      ElMessage.success('更新文章成功')
-    } else if (draftArticleId.value) {
-      // 新建模式：如果已有自动保存的草稿，更新它而不是创建新文章
-      await articleStore.updateArticleById(draftArticleId.value, submitData)
-      ElMessage.success(submitData.is_publish ? '文章已发布' : '保存成功')
-    } else {
-      await articleStore.addArticle(submitData)
-      ElMessage.success(submitData.is_publish ? '文章已发布' : '创建文章成功')
-    }
-
-    // 标记已保存，避免离开页面时提示
-    isSaved.value = true
-
-    // 清除草稿文章ID（如果是新建模式）
-    draftArticleId.value = null
-
-    // 根据参数决定是否自动跳转
-    if (autoRedirect) {
-      // 短暂延迟后跳转，确保后端处理完成
-      setTimeout(() => {
-        router.push('/articles')
-      }, 500)
-    }
-  } catch (error) {
-    if (error instanceof Error) {
-      ElMessage.error(error.message)
-    }
-  } finally {
-    loading.value = false
+  } catch (error: any) {
+    ElMessage.error(error.message || '封面上传失败')
+    return
   }
+
+  return true
 }
 
-// 检查表单是否有变化
-const hasFormChanged = (): boolean => {
-  // 比较数组是否相等
-  const arraysEqual = (a: number[], b: number[]) => {
-    if (a.length !== b.length) return false
-    const sortedA = [...a].sort()
-    const sortedB = [...b].sort()
-    return sortedA.every((val, index) => val === sortedB[index])
+// 手动、定时、离开页面共用同一个写入入口。新建成功的 ID 在后续保存中始终复用。
+const persist = async (manual: boolean): Promise<boolean> => {
+  if (!ready.value) return false
+  if (manual) {
+    if (!formData.title.trim()) {
+      ElMessage.error('请输入文章标题')
+      return false
+    }
+    if (!formData.content.trim()) {
+      ElMessage.error('请输入文章内容')
+      return false
+    }
+    if (formRef.value && !await formRef.value.validate().catch(() => false)) return false
+    await waitForLocation()
+    if (!await uploadCover()) return false
+  } else if (!canAutoSave() || !hasFormChanged()) {
+    return false
   }
 
-  // 比较 Date 对象是否相等
-  const datesEqual = (a: Date | null, b: Date | null) => {
-    if (a === null && b === null) return true
-    if (a === null || b === null) return false
-    return a.getTime() === b.getTime()
+  const fields = snapshot()
+  if (!fields.content.trim() || (manual && !fields.title.trim())) {
+    ElMessage.warning('请填写标题和正文后再保存')
+    return false
   }
 
-  return (
-    formData.title !== originalData.title ||
-    formData.content !== originalData.content ||
-    formData.summary !== originalData.summary ||
-    formData.ai_summary !== originalData.ai_summary ||
-    formData.cover !== originalData.cover ||
-    formData.category_id !== originalData.category_id ||
-    !arraysEqual(formData.tag_ids, originalData.tag_ids) ||
-    formData.location !== originalData.location ||
-    formData.is_top !== originalData.is_top ||
-    formData.is_essence !== originalData.is_essence ||
-    formData.is_outdated !== originalData.is_outdated ||
-    formData.is_publish !== originalData.is_publish ||
-    !datesEqual(formData.publish_time, originalData.publish_time) ||
-    !datesEqual(formData.update_time, originalData.update_time)
-  )
+  const data = {
+    ...fields,
+    title: fields.title.trim() || `未命名草稿 ${new Date().toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })}`,
+    summary: fields.summary.trim(),
+    ai_summary: fields.ai_summary.trim(),
+    location: fields.location.trim(),
+    publish_time: formatForBackend(fields.publish_time),
+    update_time: formatForBackend(fields.update_time)
+  }
+  if (!data.summary) {
+    data.summary = data.content.replace(/[#*`>\-\[\]]/g, '').replace(/\s+/g, ' ').trim().slice(0, 200)
+  }
+  if (articleId.value) {
+    await articleStore.updateArticleById(articleId.value, data)
+  } else {
+    const article = await articleStore.addArticle(data)
+    if (!article?.id) throw new Error('保存未返回文章编号，请检查文章列表')
+    articleId.value = article.id
+  }
+  saved.value = fields
+  if (!hasFormChanged()) clearTimeout(draftTimer)
+  restored = false
+  await syncBackup()
+  if (manual) ElMessage.success(hasFormChanged() ? '已保存上一版，仍有新修改' : '文章保存成功')
+  return true
+}
+
+let saving: Promise<boolean> | undefined
+let saveFailed = false
+const save = (manual: boolean): Promise<boolean> => {
+  if (saving && (!manual || loading.value)) return saving
+  clearTimeout(draftTimer)
+  if (manual) loading.value = true
+  const current: Promise<boolean> = (saving ?? Promise.resolve(true))
+    .then(ok => ok && persist(manual))
+    .catch(error => {
+      if (!articleStore.articleError) ElMessage.error(error?.message || '文章保存失败')
+      return false
+    })
+    .then(ok => {
+      saveFailed = !ok
+      if (saving === current) {
+        saving = undefined
+        loading.value = false
+      }
+      return ok
+    })
+  saving = current
+  return current
+}
+
+const handleSave = async (autoRedirect = true) => {
+  if (loading.value || !ready.value) return
+  if (await save(true) && autoRedirect && !hasFormChanged()) {
+    await router.push('/articles')
+  }
 }
 
 // 取消操作
@@ -794,40 +675,69 @@ const handleTagSelect = async (values: any[]) => {
   }
 }
 
-// 初始化数据
-const initData = async () => {
-  await Promise.all([articleStore.fetchCategories(), articleStore.fetchTags(), fetchSiteSettings()])
-
-  if (isEdit.value) {
-    const id = Number(route.params.id)
-    if (id) {
-      await fetchArticle(id)
-    } else {
-      ElMessage.error('无效的文章ID')
-      router.push('/articles')
+const restoreBackup = async () => {
+  const local = await backup.read().catch(disableBackup)
+  if (!local || disposed) return
+  const time = new Date(local.time).toLocaleString('zh-CN')
+  const shouldRestore = await ElMessageBox.confirm(
+    `发现 ${time} 的本机草稿「${local.fields.title || '未命名'}」。恢复后请核对内容，再手动保存。未上传的封面需重新选择。`,
+    '恢复未保存的修改？', {
+      confirmButtonText: '恢复草稿', cancelButtonText: '丢弃本机草稿', showClose: false,
+      closeOnClickModal: false, closeOnPressEscape: false
     }
+  ).then(() => true, () => false)
+  if (!shouldRestore) {
+    await backup.write().catch(disableBackup)
+    return
   }
+  // 新建页曾经成功保存过，恢复时须继续更新同一篇文章。
+  if (!articleId.value && local.articleId) await fetchArticle(local.articleId)
+  Object.assign(formData, local.fields)
+  onlineImageUrl.value = local.onlineImageUrl
+  restored = true
 }
 
-onMounted(() => {
-  if (!isEdit.value) void fillLocation()
-  void initData()
-})
+const onPageHidden = () => {
+  if (document.hidden && ready.value && hasFormChanged()) void syncBackup()
+}
+const beforeUnload = (event: BeforeUnloadEvent) => {
+  if (!ready.value || !hasFormChanged()) return
+  void syncBackup()
+  event.preventDefault()
+  event.returnValue = true
+}
 
-// 组件卸载时设置标志，防止防抖延迟执行时创建草稿
-onUnmounted(() => {
-  isUnmounted.value = true
-
-  // 清理 Blob URL
-  if (formData.cover && formData.cover.startsWith('blob:')) {
-    URL.revokeObjectURL(formData.cover)
+onMounted(async () => {
+  void Promise.allSettled([articleStore.fetchCategories(), articleStore.fetchTags(), fetchSiteSettings()])
+  try {
+    if (isEdit.value) {
+      if (!articleId.value) throw new Error('无效的文章ID')
+      await fetchArticle(articleId.value)
+    }
+    if (disposed) return
+    await restoreBackup()
+  } catch {
+    if (disposed) return
+    ElMessage.error('获取文章详情失败')
+    await router.push('/articles')
+    return
   }
+  if (disposed) return
+  ready.value = true
+  if (!isEdit.value && !restored) void fillLocation()
+  document.addEventListener('visibilitychange', onPageHidden)
+  window.addEventListener('beforeunload', beforeUnload)
 })
 
-// 存储封面的文件对象，用于后续上传
-const coverFile = ref<File | null>(null)
-
-
+onUnmounted(() => {
+  disposed = true
+  ready.value = false
+  clearTimeout(backupTimer)
+  clearTimeout(draftTimer)
+  document.removeEventListener('visibilitychange', onPageHidden)
+  window.removeEventListener('beforeunload', beforeUnload)
+  if (formData.cover.startsWith('blob:')) URL.revokeObjectURL(formData.cover)
+})
 
 // 处理封面制作按钮点击
 const handleCoverCommand = async () => {
@@ -855,59 +765,41 @@ const handleCoverMakerSave = async (imageUrl: string) => {
   }
 }
 
-// 路由离开守卫：离开页面时自动保存草稿
-onBeforeRouteLeave(async (_, __, next) => {
-  // 如果已保存，直接离开
-  if (isSaved.value) {
-    next()
-    return
+onBeforeRouteLeave(async () => {
+  if (!ready.value) return true
+  if (saving && !await saving) return false
+  if (!hasFormChanged()) {
+    // 撤销到已保存版本后快速离开时，及时清除上一轮本机备份。
+    if (backupTimer !== undefined || restored) await syncBackup(true)
+    return true
   }
 
-  // 有内容未保存
-  if (hasFormChanged()) {
-    // 只有草稿或新建文章才自动保存
-    if (canAutoSave.value) {
-      await saveDraftSilently()
-      ElMessage.info('内容已自动保存为草稿')
-    } else {
-      // 已发布文章：提示用户选择操作
-      try {
-        await ElMessageBox.confirm(
-          '当前文章未保存，是否保存后退出？',
-          '提示',
-          {
-            type: 'warning',
-            confirmButtonText: '保存并退出',
-            cancelButtonText: '放弃修改',
-            showClose: true,           // 显示 X 按钮
-            closeOnPressEscape: true,  // 允许 ESC 关闭
-            closeOnClickModal: true,   // 允许点击遮罩关闭
-            distinguishCancelAndClose: true  // 区分取消和关闭
-          }
-        )
+  clearTimeout(draftTimer)
+  if (canAutoSave() && !saveFailed) {
+    if (!await save(false) || hasFormChanged()) return false
+    ElMessage.info('内容已自动保存为草稿')
+    return true
+  }
 
-        // 用户点击"保存并退出"
-        try {
-          await handleSave(false)
-          next()
-        } catch (error) {
-          next(false)
-        }
-      } catch (action) {
-        // action 可能是 'cancel'（点击按钮） 或 'close'（点击X/ESC/遮罩）
-        if (action === 'cancel') {
-          // 用户点击"放弃修改" - 直接退出
-          next()
-        } else {
-          // 用户点击 X 或 ESC 或遮罩 = 继续编辑
-          next(false)
-        }
+  // 发布状态变更、已发布文章、恢复的本机稿和未完成的草稿都要由作者决定。
+  const canSubmit = !!formData.content.trim() && !!formData.title.trim()
+  const publish = formData.is_publish && !saved.value.is_publish
+  try {
+    await ElMessageBox.confirm(
+      canSubmit ? '当前文章有未保存的修改，是否保存后退出？' : '文章标题或正文为空，请继续编辑后再保存。',
+      '离开编辑器', {
+        type: 'warning',
+        confirmButtonText: !canSubmit ? '继续编辑' : publish ? '发布并退出' : '保存并退出',
+        cancelButtonText: '放弃修改',
+        distinguishCancelAndClose: true
       }
-      return
-    }
+    )
+  } catch (action) {
+    if (action !== 'cancel') return false
+    await syncBackup(true)
+    return true
   }
-
-  next()
+  return canSubmit && await save(true) && !hasFormChanged()
 })
 </script>
 

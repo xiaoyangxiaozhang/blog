@@ -714,9 +714,7 @@ const saveArticle = () => {
     ElMessage.warning('文章内容不能为空');
     return;
   }
-  emit('save', content);
-
-  ElMessage.success('文章保存成功');
+  emit('save', content)
 }
 
 // 插入文本到光标位置

@@ -3,6 +3,7 @@ import { keepOriginalImages } from '@/utils/imageUploadPreference'
 export { compressImage } from '@/utils/imageUpload'
 
 import request from "@/utils/request";
+import type { AxiosError } from 'axios'
 import type { FileInfo, FileListData, FileListQuery } from "@/types/file";
 
 /**
@@ -59,6 +60,7 @@ interface ChunkUploadResponse {
 export const CHUNK_UPLOAD_THRESHOLD = 10 * 1024 * 1024
 const RAW_IMAGE_PATTERN = /\.(dng|tif|tiff)$/i
 const DEFAULT_MAX_RETRIES = 3
+const CHUNK_UPLOAD_GONE = 40007
 const CHUNK_UPLOAD_STORAGE_PREFIX = 'blogtry:chunk-upload:'
 
 export const isRawImageFile = (file: File) => (
@@ -125,27 +127,47 @@ const removeStoredUploadId = (key: string) => {
   }
 }
 
+const getChunkStatus = async (uploadId: string, { signal, maxRetries = DEFAULT_MAX_RETRIES }: UploadOptions) => {
+  for (let attempt = 0; ; attempt++) {
+    throwIfAborted(signal)
+    try {
+      return await request.get<unknown, ChunkUploadInitResponse>(`/admin/files/chunk/${encodeURIComponent(uploadId)}`, { signal })
+    } catch (error) {
+      throwIfAborted(signal)
+      const { response, code } = error as AxiosError<{ code: number }>
+      // 仅由上传接口明确确认任务已失效。网关的普通 404 也不能清空断点。
+      if (response?.status === 404 && response.data?.code === CHUNK_UPLOAD_GONE) return null
+      const transient = response
+        ? response.status >= 500 || response.status === 408 || response.status === 429
+        : code === 'ERR_NETWORK' || code === 'ECONNABORTED' || code === 'ETIMEDOUT'
+      if (!transient || attempt >= maxRetries) throw error
+      await waitForRetry(attempt, signal)
+    }
+  }
+}
+
 const uploadFileInChunks = async (file: File, type: string, options: UploadOptions): Promise<UploadResponse> => {
+  throwIfAborted(options.signal)
   const storageKey = getChunkUploadStorageKey(file, type)
   let uploadId = getStoredUploadId(storageKey)
   let status: ChunkUploadInitResponse | null = null
 
   if (uploadId) {
-    try {
-      status = await request.get(`/admin/files/chunk/${encodeURIComponent(uploadId)}`)
-    } catch {
+    status = await getChunkStatus(uploadId, options)
+    if (status === null) {
       removeStoredUploadId(storageKey)
       uploadId = null
     }
   }
 
-  if (!status) {
+  if (!uploadId) {
+    throwIfAborted(options.signal)
     const createdStatus: ChunkUploadInitResponse = await request.post('/admin/files/chunk/init', {
       file_name: file.name,
       file_size: file.size,
       file_type: file.type || 'application/octet-stream',
       upload_type: type
-    })
+    }, { signal: options.signal })
     status = createdStatus
     uploadId = createdStatus.upload_id
     setStoredUploadId(storageKey, uploadId)
@@ -171,13 +193,15 @@ const uploadFileInChunks = async (file: File, type: string, options: UploadOptio
   })
   emitProgress(options.onProgress, uploadedBytes, file.size)
 
-  for (let index = 0; index < status.total_chunks; index += 1) {
+  // 分片已齐但上次合并失败时，空包重试末片，服务端直接复用已落盘的分片。
+  const mergeOnly = status.total_chunks > 0 && uploadedChunks.size === status.total_chunks
+  for (let index = mergeOnly ? status.total_chunks - 1 : 0; index < status.total_chunks; index += 1) {
     throwIfAborted(options.signal)
-    if (uploadedChunks.has(index)) continue
+    if (!mergeOnly && uploadedChunks.has(index)) continue
 
     const start = index * chunkSize
     const end = Math.min(start + chunkSize, file.size)
-    const chunk = file.slice(start, end)
+    const chunk = mergeOnly ? new Blob() : file.slice(start, end)
     let result: ChunkUploadResponse | null = null
     let lastError: unknown
 
@@ -214,8 +238,8 @@ const uploadFileInChunks = async (file: File, type: string, options: UploadOptio
     }
   }
 
-  const completedStatus: ChunkUploadInitResponse = await request.get(`/admin/files/chunk/${encodeURIComponent(uploadId)}`)
-  const result = getChunkUploadFile(completedStatus.file)
+  const completedStatus = await getChunkStatus(uploadId, options)
+  const result = getChunkUploadFile(completedStatus?.file)
   removeStoredUploadId(storageKey)
   emitProgress(options.onProgress, file.size, file.size)
   return result

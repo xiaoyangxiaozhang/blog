@@ -30,6 +30,8 @@ export interface CreateArticleRequest {
     title: string
     content: string
     summary?: string
+    ai_summary?: string
+    is_publish?: boolean
     cover?: string
     category_id?: number
     tag_ids?: number[]
@@ -44,6 +46,8 @@ export interface UpdateArticleRequest {
     title?: string
     content?: string
     summary?: string
+    ai_summary?: string
+    is_publish?: boolean
     cover?: string
     category_id?: number
     tag_ids?: number[]
